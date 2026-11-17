@@ -36,7 +36,11 @@ class NSolver(object):
         return {"rel_tol" : 1e-7,
                 "abs_tol" : 1e-7,
                 "max_iter": 50,
-                'debugging_mode': False}
+                'debugging_mode': False,
+                # Damped retry for a failed Newton step. None = off (old behaviour:
+                # a failed step stops the run). Set e.g. "retry_relaxation": [0.5]
+                # under mesh -> solver -> params in the JSON to switch it on.
+                'retry_relaxation': None}
 
     def solve_growth(self):
         abs_tol = self.solver_params["abs_tol"]
@@ -355,13 +359,32 @@ class NSolver(object):
         if(not debugging_mode):
 
             #self.costum_solver.solve(self.problem, w.vector())
-            
-            solve(Ftotal == 0, w, bcs, J = Jac,
-                solver_parameters={"newton_solver":
-                                {"relative_tolerance":rel_tol, 
-                                 "absolute_tolerance":abs_tol, 
-                                 "maximum_iterations":maxiter}}, 
-                                 form_compiler_parameters={"representation":"uflacs"})
+
+            # Keep the state from before this step so a failed (NaN) step can be undone
+            w_backup = w.copy(deepcopy=True)
+            try:
+                solve(Ftotal == 0, w, bcs, J = Jac,
+                    solver_parameters={"newton_solver":
+                                    {"relative_tolerance":rel_tol, 
+                                     "absolute_tolerance":abs_tol, 
+                                     "maximum_iterations":maxiter}}, 
+                                     form_compiler_parameters={"representation":"uflacs"})
+            except RuntimeError:
+                retry_relax = self.solver_params['retry_relaxation']
+                if retry_relax is None:
+                    raise    # retry switched off: fail exactly as before
+                if self.comm.Get_rank() == 0:
+                    print ("Newton failed: retrying this step with relaxation_parameter = %g" % retry_relax)
+                w.assign(w_backup)    # undo the diverged iterates
+                solve(Ftotal == 0, w, bcs, J = Jac,
+                    solver_parameters={"newton_solver":
+                                    {"relative_tolerance":rel_tol, 
+                                     "absolute_tolerance":abs_tol, 
+                                     "maximum_iterations":maxiter,
+                                     "relaxation_parameter":retry_relax}}, 
+                                     form_compiler_parameters={"representation":"uflacs"})
+                if self.comm.Get_rank() == 0:
+                    print ("Newton retry converged")
             if self.comm.Get_rank() == 0:
                 print ('LU solver')
 

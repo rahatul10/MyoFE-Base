@@ -32,11 +32,12 @@ penalty: forms.py carries -p*(J - 1) in the strain energy, which puts
     sigma = sigma_passive + sigma_active - p*I
 
     "multiplier"  ->  p
-    "stress"      ->  -tr(sigma)/3  =  p - tr(sigma_pas + sigma_act)/3
+    "stress"      ->  +tr(sigma)/3  =  tr(sigma_pas + sigma_act)/3 - p
 
-They differ by the trace of the passive and active stress.  Active stress is
-uniaxial along the fibre, so its trace is large during systole and the two
-sources diverge most when contraction is strongest.
+i.e. "stress" is the mean normal stress, tension positive (Wang Eq. 17, no
+minus sign -- see return_imp_function).  It is positive in systole because
+the active stress is uniaxial and tensile along the fibre, so its trace is
+large; the two sources diverge most when contraction is strongest.
 
 For "stress" the total PK2 comes from mesh.py:
 

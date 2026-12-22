@@ -3355,7 +3355,19 @@ class LV_simulation():
                             expression = fn[name].sub(0)[i] if name == 'w' else fn[name][i]
                         else:
                             raise ValueError('Unknown spatial output specification: ' + str(spec))
-                        result = project(expression, qspace).vector().get_local()[:]
+                        if kind == 'fiber_stress' and key in (
+                                'passive_total_stress', 'bulk_passive', 'total_stress'):
+                            # These hold the Guccione exponentials.  Projecting them
+                            # straight onto the quadrature space makes FFC compile
+                            # them with quadrature representation, which takes
+                            # effectively forever.  Go through DG1 with uflacs, as
+                            # implement_time_step does for pass_stress_list.
+                            temp_DG = project(expression,
+                                FunctionSpace(self.mesh.model['mesh'], "DG", 1),
+                                form_compiler_parameters={"representation":"uflacs"})
+                            result = interpolate(temp_DG, qspace).vector().get_local()[:]
+                        else:
+                            result = project(expression, qspace).vector().get_local()[:]
                     cache[spec] = np.asarray(result, dtype=float)
                 values[field] = cache[spec]
                 if values[field].shape != (self.local_n_of_int_points,) or \

@@ -253,16 +253,24 @@ COUPLING_TYPES = {
 #     k_1_<terr>            SRX -> DRX rate in use (the baroreflex moves it)
 #     active_stress_<terr>  cross-bridge (active) stress along the fibre, Pa --
 #                           LV_simulation's cb_stress_list, so one timestep old
+#     M_SRX_<terr>          fraction of myosin heads super-relaxed
+#     M_DRX_<terr>          fraction disordered-relaxed (detached, available)
+#     M_FG_<terr>           fraction attached, force-generating
+#                           the three are MyoSim's own state fractions, taken
+#                           after this timestep's MyoSim update
 # Each is the volume-weighted mean over the territory's integration points
 # (reference cell volumes), summed over all MPI ranks.  OFF unless asked for,
 # inside "perfusion" -- pick the ones you want:
 #     "territory_outputs": [{"J3": true, "J4": true, "k_3": true,
 #                            "k_4_0": true, "k_4_1": true, "k_1": true,
-#                            "active_stress": true}]
-# Fields left out (or false) are not saved; [true] saves all seven; leaving
+#                            "active_stress": true, "M_SRX": true,
+#                            "M_DRX": true, "M_FG": true}]
+# Fields left out (or false) are not saved; [true] saves all ten; leaving
 # the key out saves none.  k_f_<terr> and perfusion_p_<terr> are not part of
 # this: they are always saved while either coupling is on.
-TERRITORY_FIELDS = ('J3', 'J4', 'k_3', 'k_4_0', 'k_4_1', 'k_1', 'active_stress')
+TERRITORY_FIELDS = ('J3', 'J4', 'k_3', 'k_4_0', 'k_4_1', 'k_1', 'active_stress',
+                    'M_SRX', 'M_DRX', 'M_FG')
+MYOSIN_STATES = ('M_SRX', 'M_DRX', 'M_FG')
 
 
 def _is_root(parent):
@@ -1009,7 +1017,7 @@ class perfusion(object):
 
     def territory_output_step(self, mesh_model):
         """Every timestep, after MyoSim and the FE solve: territory means of
-        J_3, J_4, the rates in use and active stress.  Collective under MPI --
+        J_3, J_4, the rates in use, active stress and myosin states.  Collective under MPI --
         every rank calls it every step, so the Allreduce always matches."""
         to = self.terr_out
         hs_list = getattr(self.parent, 'hs_objs_list', None)
@@ -1028,8 +1036,19 @@ class perfusion(object):
         if cb is not None and len(cb) != len(hs_list):
             cb = None
 
+        # The myosin states are read only if asked for.  A missing one stops
+        # the run: a column of zeros would look like a real result.
+        states = [(TERRITORY_FIELDS.index(f) + 1, f) for f in MYOSIN_STATES
+                  if f in to['fields']]
+        if states and len(hs_list) > 0:
+            absent = [f for k, f in states if f not in hs_list[0].myof.data]
+            if absent:
+                raise ValueError("territory_outputs: %s not in myof.data; it "
+                                 "has %s" % (absent,
+                                             sorted(hs_list[0].myof.data)))
+
         # row 0: weight; then one row per TERRITORY_FIELDS entry, in order
-        # J3, J4, k_3, k_4_0, k_4_1, k_1, active stress
+        # J3, J4, k_3, k_4_0, k_4_1, k_1, active stress, M_SRX, M_DRX, M_FG
         acc = np.zeros((1 + len(TERRITORY_FIELDS), len(terms)))
         for j, h in enumerate(hs_list):
             i = pidx[j]
@@ -1048,6 +1067,8 @@ class perfusion(object):
             acc[6, i] += w * float(md.get('k_1', np.nan))
             if cb is not None:
                 acc[7, i] += w * float(cb[j])
+            for k, f in states:
+                acc[k, i] += w * float(np.sum(md[f]))
 
         comm = getattr(self.parent, 'comm', None)
         if comm is not None and comm.Get_size() > 1:

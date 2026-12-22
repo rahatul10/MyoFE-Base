@@ -10,13 +10,13 @@
                         "aorta_resistance"
                     ],
                     "t_stop_s": [
-                        300
+                        400
                     ],
                     "total_change": [
                         170
                     ],
                     "t_start_s": [
-                        200
+                        300
                     ],
                     "level": [
                         "circulation"
@@ -31,7 +31,7 @@
                         400
                     ],
                     "t_start_s": [
-                        100
+                        300
                     ]
                 }
             ]
@@ -530,12 +530,10 @@
             "territory_outputs": [
                 {
                     "J3": true,
-                    "J4": true,
-                    "k_3": true,
-                    "k_4_0": true,
-                    "k_4_1": true,
-                    "k_1": true,
-                    "active_stress": true
+                    "active_stress": true,
+                    "M_SRX": true,
+                    "M_DRX": true,
+                    "M_FG": true
                 }
             ]
         }
@@ -564,7 +562,7 @@
             "/mnt/gpfs2_4m/scratch/ris237/perfusion_coupling/lad/p20/sim_output/"
         ],
         "dumping_spatial_in_average": [
-            true
+            false
         ],
         "output_data_path": [
             "/mnt/gpfs2_4m/scratch/ris237/perfusion_coupling/lad/p20/sim_output/data.csv"
@@ -576,7 +574,33 @@
             4
         ],
         "save_spatial_data": [
-            false
+            true
+        ],
+        "output_mode": [
+            "buffered"
+        ],
+        "output_batch_size": [
+            100
+        ],
+        "global_csv_frequency_n": [
+            1
+        ],
+        "spatial_csv_frequency_n": [
+            1
+        ],
+        "mesh_frequency_n": [
+            100
+        ],
+        "spatial_csv_fields": [
+            "active_stress",
+            "Sff",
+            "sff_mean",
+            "alpha_f",
+            "hs_length",
+            "total_passive",
+            "M_DRX",
+            "M_SRX",
+            "M_FG"
         ]
     },
     "mesh": {

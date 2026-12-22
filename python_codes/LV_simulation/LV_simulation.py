@@ -2,7 +2,7 @@
 """
 
 
-@author: Mehri
+@author: Rahat
 """
 
 from ast import operator
@@ -34,6 +34,485 @@ from .fiber_reorientation import fiber_reorientation as fr
 from .dependencies.assign_local_coordinate_system import assign_local_coordinate_system as lcs
 
 from mpi4py import MPI
+# SARA: Self-contained buffered CSV I/O (no physics/helper module changes).
+# INLINE_RAHAT_BUFFERED_HELPER_START
+import re as _rahat_re
+import shutil as _rahat_shutil
+
+try:
+    _rahat_string_types = (basestring,)
+except NameError:
+    _rahat_string_types = (str,)
+
+
+def _rahat_output_option(config, name, default):
+    value = config.get(name, default)
+    if isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError('%s must have exactly one value' % name)
+        return value[0]
+    return value
+
+
+def _rahat_positive_integer(config, name, default):
+    value = _rahat_output_option(config, name, default)
+    if isinstance(value, bool) or int(value) != value or int(value) < 1:
+        raise ValueError('%s must be a positive integer' % name)
+    return int(value)
+
+
+def _rahat_field_list(config, name):
+    fields = config.get(name, [])
+    if not isinstance(fields, (list, tuple)):
+        raise ValueError('%s must be a list of field names' % name)
+    if any(not isinstance(f, _rahat_string_types) or not _rahat_re.match(
+            r'^[A-Za-z_][A-Za-z0-9_.]*$', f) or (f in ('time', 'lx', 'ly', 'lz') and name == 'spatial_csv_fields')
+            for f in fields):
+        raise ValueError('%s has invalid field name (spatial time is automatic)' % name)
+    if len(set(fields)) != len(fields):
+        raise ValueError('%s contains duplicate fields' % name)
+    return list(fields)
+
+
+def _rahat_read_buffered_config(config):
+    frequency = _rahat_positive_integer(config, 'frequency_n', 1)
+    fields = _rahat_field_list(config, 'spatial_csv_fields')
+    enabled = _rahat_output_option(config, 'save_spatial_data', bool(fields))
+    if not isinstance(enabled, bool):
+        raise ValueError('save_spatial_data must be true or false')
+    if enabled != bool(fields):
+        raise ValueError('Enable save_spatial_data and select a nonempty spatial_csv_fields list together')
+    if enabled and _rahat_output_option(config, 'dumping_spatial_in_average', False):
+        raise ValueError('Selected Gauss-point histories require dumping_spatial_in_average=false')
+    if config.get('spatial_data_fields'):
+        raise ValueError('In buffered mode use spatial_csv_fields, not legacy spatial_data_fields')
+    # SARA: 0 retains the whole history; positive integers retain completed beats.
+    last_n_cycles = _rahat_output_option(config, 'save_last_n_cycles', 0)
+    if isinstance(last_n_cycles, bool) or int(last_n_cycles) != last_n_cycles or int(last_n_cycles) < 0:
+        raise ValueError('save_last_n_cycles must be a nonnegative integer')
+    last_n_cycles = int(last_n_cycles)
+    if last_n_cycles and not enabled:
+        raise ValueError('save_last_n_cycles requires selected spatial CSV fields')
+    if _rahat_output_option(config, 'save_f0_history', False):
+        raise ValueError('Select f01,f02,f03 CSV fields instead of save_f0_history')
+    path = _rahat_output_option(config, 'output_data_path', None)
+    if not isinstance(path, _rahat_string_types) or not path or os.path.basename(path) != 'data.csv':
+        raise ValueError('Buffered output requires output_data_path ending in data.csv')
+    return dict(mode='buffered', batch_size=_rahat_positive_integer(
+        config, 'output_batch_size', 100),
+        global_csv_frequency_n=_rahat_positive_integer(config, 'global_csv_frequency_n', frequency),
+        spatial_csv_frequency_n=_rahat_positive_integer(config, 'spatial_csv_frequency_n', frequency),
+        mesh_frequency_n=_rahat_positive_integer(config, 'mesh_frequency_n', frequency),
+        save_spatial_data=enabled, save_last_n_cycles=last_n_cycles, selected_spatial_fields=fields,
+        requested_global_fields=_rahat_field_list(config, 'global_csv_fields'),
+        data_path=path)
+
+
+def _rahat_validate_partition(dofmaps, total):
+    maps = [np.asarray(m) for m in dofmaps]
+    if not maps or total < 1 or any(m.ndim != 1 or m.dtype.kind not in 'iu' for m in maps):
+        raise ValueError('Expected nonempty integral scalar quadrature partition')
+    joined = np.concatenate(maps)
+    if len(joined) != total or not np.array_equal(np.sort(joined), np.arange(total)):
+        raise ValueError('Missing, duplicate or out-of-range global quadrature DOFs')
+    return [m.astype(np.int64, copy=True) for m in maps]
+
+
+def _rahat_assemble_output(rank_arrays, maps, total):
+    """Assemble arrays whose last dimension is local DOF order."""
+    if len(rank_arrays) != len(maps):
+        raise ValueError('Missing MPI rank payload')
+    first = np.asarray(rank_arrays[0], dtype=float)
+    if first.ndim == 0:
+        raise ValueError('Array expected, not scalar')
+    result = np.empty(first.shape[:-1] + (total,), dtype=float)
+    for values, ids in zip(rank_arrays, maps):
+        values = np.asarray(values, dtype=float)
+        if values.shape != first.shape[:-1] + (len(ids),):
+            raise ValueError('Rank payload shape does not match its DOF map')
+        if not np.isfinite(values).all():
+            raise ValueError('Nonfinite spatial output; refusing invalid batch')
+        result[..., ids] = values
+    return result
+
+
+def _rahat_collective_check(comm, error, label):
+    """Propagate local output-validation failures before collective I/O."""
+    errors = comm.allgather(error)
+    for rank, detail in enumerate(errors):
+        if detail:
+            raise RuntimeError('%s (rank %d): %s' % (label, rank, detail))
+
+
+def _rahat_root_action(comm, action, label):
+    error = None
+    if comm.Get_rank() == 0:
+        try:
+            action()
+        except Exception as exc:
+            error = '%s: %s' % (exc.__class__.__name__, exc)
+    error = comm.bcast(error, root=0)
+    if error is not None:
+        raise RuntimeError('%s: %s' % (label, error))
+
+
+class _RahatBufferedOutput(object):
+    def __init__(self, comm, config, total_steps, local_count, total_points,
+                 dofmaps=None):
+        self.comm = comm
+        self.config = dict(config)
+        self.rank = comm.Get_rank()
+        self.total_steps = int(total_steps)
+        self.local_count = int(local_count)
+        self.total_points = int(total_points)
+        self.fields = config['selected_spatial_fields']
+        self.directory = os.path.abspath(os.path.dirname(config['data_path']) or '.')
+        self.data_path = os.path.join(self.directory, 'data.csv')
+        self.batch_size = config['batch_size']
+        self.global_count = self.spatial_count = 0
+        self.global_rows = self.spatial_rows = self.flushes = 0
+        self.csv_seconds = 0.0
+        self.failed = False
+        self.global_columns = None
+        self.maps = None
+        if self.fields:
+            self.maps = _rahat_validate_partition(dofmaps, self.total_points)
+            if len(self.maps) != comm.Get_size() or len(self.maps[self.rank]) != local_count:
+                raise ValueError('MPI rank count or local quadrature DOF count mismatch')
+        self.spatial = dict((f, np.empty((self.batch_size, local_count), dtype=float))
+                            for f in self.fields)
+        self.spatial_times = np.empty(self.batch_size, dtype=float)
+        # SARA: Rolling on-disk cycle cache, bounded by N completed + 1 open beat.
+        self.last_n_cycles = int(config.get('save_last_n_cycles', 0))
+        self.rolling_cycles = bool(self.fields and self.last_n_cycles)
+        self.cycle_cache = os.path.join(self.directory, '.spatial_cycle_cache')
+        self.completed_cycles = []
+        self.current_cycle = None
+        self.cycle_serial = 0
+        self.previous_beat_signal = False
+        self.spatial_rows_final = 0
+
+    def prepare_directory(self, mesh_path=None):
+        def action():
+            # A unique output directory is mandatory, even after interrupted jobs.
+            if os.path.exists(self.directory):
+                if not os.path.isdir(self.directory) or os.listdir(self.directory):
+                    raise RuntimeError('Output directory must be new or empty: ' + self.directory)
+            else:
+                os.makedirs(self.directory)
+            if mesh_path:
+                mesh_dir = os.path.abspath(mesh_path)
+                if mesh_dir != self.directory and os.path.exists(mesh_dir):
+                    if not os.path.isdir(mesh_dir) or os.listdir(mesh_dir):
+                        raise RuntimeError('Mesh output directory must be new or empty: ' + mesh_dir)
+                if not os.path.isdir(mesh_dir):
+                    os.makedirs(mesh_dir)
+            if self.rolling_cycles:
+                os.makedirs(self.cycle_cache)
+            self._metadata(False)
+        _rahat_root_action(self.comm, action, 'Output directory preparation failed')
+
+    def set_global_schema(self, global_data):
+        def action():
+            # Match legacy pandas dict column layout, including write_mode.
+            columns = list(pd.DataFrame(global_data).columns)
+            selected = self.config['requested_global_fields']
+            if selected:
+                unknown = set(selected)-set(columns)
+                if unknown:
+                    raise ValueError('Unknown global_csv_fields: ' + ', '.join(sorted(unknown)))
+                keep = set(selected) | set(['time', 'write_mode'])
+                columns = [c for c in columns if c in keep]
+            if 'time' not in columns:
+                raise ValueError('Global CSV requires time')
+            self.global_columns = columns
+            self._metadata(False)
+        _rahat_root_action(self.comm, action, 'Global output schema failed')
+
+    def write_reference(self, local_metadata):
+        """Metadata values are (local_count,) or (local_count,3)."""
+        if not self.fields:
+            return
+        error = None
+        try:
+            for name, array in local_metadata.items():
+                array = np.asarray(array)
+                if array.shape not in ((self.local_count,), (self.local_count, 3)):
+                    raise ValueError('Invalid metadata shape: ' + name)
+                if not np.isfinite(array).all():
+                    raise ValueError('Nonfinite metadata: ' + name)
+            if 'quadrature_dof' not in local_metadata:
+                raise ValueError('Coordinates are mandatory')
+        except Exception as exc:
+            error = str(exc)
+        _rahat_collective_check(self.comm, error, 'Reference metadata validation failed')
+        ranks = self.comm.gather(local_metadata, root=0)
+        def action():
+            output = {}
+            for name in local_metadata:
+                output[name] = _rahat_assemble_output([np.asarray(r[name]).T for r in ranks],
+                                        self.maps, self.total_points).T
+                np.save(os.path.join(self.directory, name + '.npy'), output[name])
+            ids = np.arange(self.total_points, dtype=np.int64)
+            np.save(os.path.join(self.directory, 'quadrature_global_dof.npy'), ids)
+            xyz = output['quadrature_dof']
+            frame = pd.DataFrame(xyz, columns=['x', 'y', 'z'])
+            frame.insert(0, 'global_dof', ids)
+            frame.to_csv(os.path.join(self.directory, 'integration_points.csv'), index=False,
+                         float_format='%.17g')
+            # MyoFE-H convention: single immutable reference geometry row.
+            for i, label in enumerate(('lx', 'ly', 'lz')):
+                frame = pd.DataFrame(xyz[:, i].reshape((1, -1)), columns=ids)
+                frame['time'] = 0.0
+                frame.index = [0]
+                frame.to_csv(os.path.join(self.directory, label + '_data.csv'),
+                             float_format='%.17g')
+        _rahat_root_action(self.comm, action, 'Reference metadata write failed')
+
+    # SARA: Close and rotate actual heart-rate-controller cycles before
+    # recording the boundary sample. The first observed beat opens a cycle.
+    def _cycle_directory(self, cycle):
+        return os.path.join(self.cycle_cache, 'cycle_%09d' % cycle['cycle_id'])
+
+    def observe_beat(self, new_beat, step, timestamp, global_data):
+        if not self.rolling_cycles:
+            return
+        error = None
+        signal = False
+        try:
+            arr = np.asarray(new_beat)
+            if arr.ndim != 0 or arr.dtype.kind not in 'biuf' or arr.item() not in (0, 1):
+                raise ValueError('new_beat must be a scalar binary event from the heart-rate controller')
+            signal = bool(arr.item())
+            if not np.isfinite(timestamp):
+                raise ValueError('Nonfinite cardiac-cycle timestamp')
+        except Exception as exc:
+            error = str(exc)
+        # All ranks must make identical decisions before any collective flush.
+        states = self.comm.allgather((error, int(step), timestamp, signal))
+        if any(state[0] for state in states):
+            raise RuntimeError('Invalid heart-rate beat signal: %s' % next(state[0] for state in states if state[0]))
+        if any(state != states[0] for state in states):
+            raise RuntimeError('MPI ranks disagree on cardiac-cycle boundary')
+        boundary = signal and not self.previous_beat_signal
+        self.previous_beat_signal = signal
+        if not boundary:
+            return
+        # The boundary belongs to the new beat, not the beat being closed.
+        self.flush(global_data)
+        expired = []
+        if self.current_cycle is not None:
+            closed = dict(self.current_cycle)
+            closed['end_step_exclusive'] = int(step)
+            closed['end_time_exclusive'] = float(timestamp)
+            self.completed_cycles.append(closed)
+            expired = self.completed_cycles[:-self.last_n_cycles]
+            self.completed_cycles = self.completed_cycles[-self.last_n_cycles:]
+        self.cycle_serial += 1
+        self.current_cycle = dict(cycle_id=self.cycle_serial, start_step=int(step),
+                                  start_time=float(timestamp), rows=0)
+        def action():
+            os.makedirs(self._cycle_directory(self.current_cycle))
+            # Commit the retained ledger before deleting no-longer-needed cycles.
+            self._metadata(False)
+            for cycle in expired:
+                _rahat_shutil.rmtree(self._cycle_directory(cycle))
+        try:
+            _rahat_root_action(self.comm, action, 'Cardiac-cycle cache rotation failed')
+        except RuntimeError:
+            self.failed = True
+            raise
+
+    def spatial_sampling_enabled(self):
+        return bool(self.fields) and (not self.rolling_cycles or self.current_cycle is not None)
+
+    def put_spatial(self, values, timestamp):
+        if self.rolling_cycles and self.current_cycle is None:
+            raise RuntimeError('Spatial recording before first observed beat is not allowed')
+        if self.spatial_count >= self.batch_size:
+            raise RuntimeError('Spatial buffer overflow')
+        if set(values) != set(self.fields):
+            raise ValueError('Spatial extraction did not return exactly the requested fields')
+        if not np.isfinite(timestamp):
+            raise ValueError('Nonfinite timestamp')
+        # Do not advance the buffer until all selected fields are valid.
+        for f in self.fields:
+            v = np.asarray(values[f], dtype=float)
+            if v.shape != (self.local_count,) or not np.isfinite(v).all():
+                raise ValueError('Invalid scalar quadrature vector for ' + f)
+            self.spatial[f][self.spatial_count, :] = v
+        self.spatial_times[self.spatial_count] = timestamp
+
+    def append_frame(self, frame, path, offset, spatial=False):
+        # Preserve Sara's MyoFE-H CSV index convention; actual times last.
+        frame.index = (np.zeros(len(frame), dtype=int) if spatial else
+                       np.arange(offset, offset + len(frame)))
+        frame.to_csv(path, mode='a', header=not os.path.exists(path),
+                     index=True, float_format='%.17g')
+
+    def flush(self, global_data):
+        if self.failed:
+            raise RuntimeError('Output failed before; do not retry a possibly partial append')
+        g = self.global_count
+        s = self.spatial_count
+        if not g and not s:
+            return
+        counts = self.comm.allgather((g, s))
+        if any(c != counts[0] for c in counts):
+            self.failed = True
+            raise RuntimeError('MPI output counters differ; refusing to append')
+        payloads = None
+        if s:
+            local = dict((f, self.spatial[f][:s, :].copy()) for f in self.fields)
+            payloads = self.comm.gather(local, root=0)
+        def action():
+            start = time.time()
+            if g:
+                data = {}
+                for name in self.global_columns:
+                    v = global_data[name]
+                    data[name] = np.full(g, v) if np.isscalar(v) else np.asarray(v)[:g]
+                    if data[name].shape != (g,) or not np.isfinite(data[name]).all():
+                        raise ValueError('Invalid global history: ' + name)
+                frame = pd.DataFrame(data, columns=self.global_columns)
+                self.append_frame(frame, self.data_path, self.global_rows)
+            if s:
+                for f in self.fields:
+                    values = _rahat_assemble_output([p[f] for p in payloads], self.maps, self.total_points)
+                    frame = pd.DataFrame(values, columns=np.arange(self.total_points))
+                    frame['time'] = self.spatial_times[:s]
+                    # SARA: Stage rolling-mode data in the current complete/partial cycle.
+                    spatial_dir = (self._cycle_directory(self.current_cycle)
+                                   if self.rolling_cycles else self.directory)
+                    self.append_frame(frame, os.path.join(spatial_dir, f + '_data.csv'),
+                                      self.spatial_rows, spatial=True)
+            self.csv_seconds += time.time()-start
+            # Commit marker only after every file was appended successfully.
+            self._metadata(False, global_rows=self.global_rows+g,
+                           spatial_rows=self.spatial_rows+s, flushes=self.flushes+1,
+                           current_cycle_rows=(self.current_cycle['rows']+s
+                                               if self.rolling_cycles and self.current_cycle is not None else None))
+        try:
+            _rahat_root_action(self.comm, action, 'Buffered append failed; files may have uncommitted tails')
+        except RuntimeError:
+            self.failed = True
+            raise
+        self.global_rows += g
+        self.spatial_rows += s
+        if self.rolling_cycles and self.current_cycle is not None:
+            self.current_cycle['rows'] += s
+        self.flushes += 1
+        self.global_count = self.spatial_count = 0
+
+    def _metadata(self, complete, **overrides):
+        m = dict(self.config)
+        m.pop('data_path', None)
+        m['selected_global_fields'] = self.global_columns or []
+        m.update(complete=bool(complete), global_rows_written=self.global_rows,
+                 spatial_rows_written=self.spatial_rows, flushes=self.flushes,
+                 csv_write_seconds=self.csv_seconds,
+                 global_quadrature_points=self.total_points,
+                 expected_global_rows=self.total_steps//self.config['global_csv_frequency_n']+1,
+                 expected_spatial_rows=(self.total_steps//self.config['spatial_csv_frequency_n']+1
+                                        if self.fields else 0),
+                 time_convention='original Rahat output timestamp (post-solve state labeled by pre-increment time)',
+                 spatial_index='legacy zero index; GP columns global scalar DOF; time last',
+                 geometry='startup reference coordinates; topology/DOF remapping unsupported')
+        if 'global_rows' in overrides:
+            m['global_rows_written'] = overrides['global_rows']
+        if 'spatial_rows' in overrides:
+            m['spatial_rows_written'] = overrides['spatial_rows']
+        if 'flushes' in overrides:
+            m['flushes'] = overrides['flushes']
+        # SARA: Distinguish staged rows from final CSV rows in rolling mode.
+        if self.rolling_cycles:
+            current = dict(self.current_cycle) if self.current_cycle is not None else None
+            if current is not None and overrides.get('current_cycle_rows') is not None:
+                current['rows'] = overrides['current_cycle_rows']
+            kept = sum(cycle['rows'] for cycle in self.completed_cycles)
+            m.update(spatial_retention_mode='last_completed_cycles',
+                     spatial_rows_sampled_total=overrides.get('spatial_rows', self.spatial_rows),
+                     spatial_rows_written=self.spatial_rows_final if complete else 0,
+                     expected_spatial_rows=kept if complete else None,
+                     completed_cycles_seen=max(0, self.cycle_serial-1),
+                     retained_completed_cycles=list(self.completed_cycles),
+                     completed_cycle_rows_retained=kept,
+                     open_cycle=current,
+                     open_cycle_excluded_from_final=True,
+                     spatial_rows_staged=(0 if complete else kept+(current['rows'] if current else 0)),
+                     retained_cycle_count=len(self.completed_cycles),
+                     requested_completed_cycles=self.last_n_cycles,
+                     requested_cycle_count_reached=len(self.completed_cycles)==self.last_n_cycles,
+                     cycle_interval='[new_beat, next new_beat); pre-first-beat and final partial beat excluded',
+                     spatial_final_files_ready=bool(complete))
+        else:
+            m.update(spatial_retention_mode='full_history', spatial_final_files_ready=bool(complete))
+        path = os.path.join(self.directory, 'output_metadata.json')
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as handle:
+            json.dump(m, handle, indent=2, sort_keys=True)
+        os.rename(tmp, path)
+
+    # SARA: Publish only the last N completed cycles, without reading the
+    # histories into RAM and without ever including the final partial beat.
+    def _publish_completed_cycles(self):
+        paths = []
+        header = (',' + ','.join(str(i) for i in range(self.total_points)) + ',time\n').encode('ascii')
+        for field in self.fields:
+            destination = os.path.join(self.directory, field + '_data.csv')
+            temporary = destination + '.tmp'
+            with open(temporary, 'wb') as output:
+                output.write(header)
+                for cycle in self.completed_cycles:
+                    expected = cycle['rows']
+                    if not expected:
+                        continue
+                    source = os.path.join(self._cycle_directory(cycle), field + '_data.csv')
+                    count = 0
+                    with open(source, 'rb') as handle:
+                        if handle.readline().rstrip(b'\r\n') != header.rstrip(b'\r\n'):
+                            raise RuntimeError('Spatial cycle CSV columns changed: ' + field)
+                        for line in handle:
+                            if not line.endswith(b'\n'):
+                                raise RuntimeError('Incomplete spatial cycle CSV row: ' + field)
+                            output.write(line)
+                            count += 1
+                    if count != expected:
+                        raise RuntimeError('Incorrect committed cycle row count: ' + field)
+            paths.append((temporary, destination))
+        for temporary, destination in paths:
+            os.rename(temporary, destination)
+
+    def finish(self, global_data):
+        self.flush(global_data)
+        if self.global_rows != self.total_steps//self.config['global_csv_frequency_n']+1:
+            raise RuntimeError('Incorrect final global row count')
+        if self.rolling_cycles:
+            try:
+                _rahat_root_action(self.comm, self._publish_completed_cycles,
+                                   'Final completed-cycle CSV publication failed')
+                self.spatial_rows_final = sum(cycle['rows'] for cycle in self.completed_cycles)
+                _rahat_root_action(self.comm, lambda: self._metadata(True), 'Final metadata write failed')
+            except RuntimeError:
+                self.failed = True
+                raise
+            # Metadata is committed before cleanup; final CSVs are valid even
+            # if scratch cleanup fails. Keep only final files on normal runs.
+            if self.rank == 0:
+                try:
+                    _rahat_shutil.rmtree(self.cycle_cache)
+                except Exception as exc:
+                    print('Warning: final CSVs are complete, but cycle cache cleanup failed: %s' % exc)
+                if len(self.completed_cycles) < self.last_n_cycles:
+                    print('Warning: retained %d of %d requested completed cycles' %
+                          (len(self.completed_cycles), self.last_n_cycles))
+        else:
+            expected_spatial = (self.total_steps//self.config['spatial_csv_frequency_n']+1
+                                if self.fields else 0)
+            if self.spatial_rows != expected_spatial:
+                raise RuntimeError('Incorrect final spatial row count')
+            _rahat_root_action(self.comm, lambda: self._metadata(True), 'Final metadata write failed')
+# INLINE_RAHAT_BUFFERED_HELPER_END
 
 
 
@@ -356,9 +835,12 @@ class LV_simulation():
 
         """ If required, create the coronary perfusion model """
         if ('perfusion' in instruction_data['model']):
+            # p[0] is the aorta compartment.  The coronary ostia sit in the
+            # aortic root, upstream of the systemic arterial resistance, so
+            # the inlet is aortic and not arterial pressure.
             self.perf = perf.perfusion(instruction_data['model']['perfusion'],
                                        self,
-                                       self.circ.data['pressure_arteries'])
+                                       self.circ.data['p'][0])
         else:
             self.perf = []
         # If required, create the growth object
@@ -392,7 +874,13 @@ class LV_simulation():
         ## container for fiber reorientation_ hardcoded as was not working in initialization
         # for num of time step here  instruction is used not prot(modeling protocol) as it prot is not defined yet (def in run simulation)
         # to include initial fiber as zero time step, size of below mattrix is no_of_time_steps+1
-        self.f0_vs_time_array = np.zeros((self.global_n_of_int_points,3,int(instruction_data['protocol']['no_of_time_steps'][0])+1))
+        # SARA: The original full-history writer is commented out. Omit this
+        # dormant time-scaled allocation only in explicitly buffered mode.
+        if _rahat_output_option(instruction_data.get('output_handler', {}), 'output_mode',
+                         'legacy') == 'buffered':
+            self.f0_vs_time_array = None
+        else:
+            self.f0_vs_time_array = np.zeros((self.global_n_of_int_points,3,int(instruction_data['protocol']['no_of_time_steps'][0])+1))
         self.fdiff_mag = []    
         self.fdiff_ang = [] 
         self.f0_mag = [] 
@@ -590,6 +1078,17 @@ class LV_simulation():
             data_field.append('time')
             data_field = data_field + ['Sff','sff_mean','alpha_f','total_stress_spatial']
 
+            # Remove repeated field names. 'hs_length', 'k_1' and
+            # 'cb_number_density' appear both in the default hs/myof keys and
+            # in spatial_extra. Duplicate column names make the old pandas in
+            # the container crash on the first .at[] write
+            # ('BlockManager' object has no attribute 'T').
+            unique_fields = []
+            for f in data_field:
+                if f not in unique_fields:
+                    unique_fields.append(f)
+            data_field = unique_fields
+
             for f in data_field:
                 s = pd.Series(data=np.zeros(rows), name=f)
                 spatial_data = pd.concat([spatial_data, s], axis=1)
@@ -633,62 +1132,39 @@ class LV_simulation():
                 self.dumping_data_frequency = \
                     output_struct['frequency_n'][0]
 
-        # Saving window, set in output_handler (both optional):
-        #   "save_last_n_cycles": [4]   data.csv rows and mesh_object_to_save
-        #                               fields only for the last 4 cardiac
-        #                               cycles.  [0] or left out: every cycle,
-        #                               exactly as before.
-        #   "save_spatial_data": [false] skip the per-Gauss-point collection
-        #                               done at every dump (about a dozen
-        #                               projections).  handle_output never
-        #                               writes it to disk.  Left out: true,
-        #                               as before.
-        self.save_last_n_cycles = 0
-        self.save_spatial_data = True
-        if output_struct:
-            if 'save_last_n_cycles' in output_struct:
-                self.save_last_n_cycles = \
-                    int(output_struct['save_last_n_cycles'][0])
-                if self.save_last_n_cycles < 0:
-                    raise ValueError('save_last_n_cycles must be >= 0 '
-                                     '(0 = save every cycle)')
-            if 'save_spatial_data' in output_struct:
-                self.save_spatial_data = \
-                    bool(output_struct['save_spatial_data'][0])
-        self.saving_on = (self.save_last_n_cycles == 0)
-        if self.comm.Get_rank() == 0:
-            if self.saving_on:
-                print 'Saving every cycle'
-            else:
-                print 'Saving only the last %d cycles' % self.save_last_n_cycles
-            if not self.save_spatial_data:
-                print 'Per-Gauss-point spatial data collection is OFF'
 
+        # SARA: Opt-in bounded-memory buffers; retain original legacy mode.
+        mode = _rahat_output_option(output_struct or {}, 'output_mode', 'legacy')
+        if mode not in ('legacy', 'buffered'):
+            raise ValueError('output_mode must be legacy or buffered')
+        self.optimized_output = mode == 'buffered'
+        if self.optimized_output:
+            self._buffered_setup(output_struct)
+        else:
+            # Define simulation data holders for storing 
+            # 1-D variables (pressure, volume, etc.)
+            if self.comm.Get_rank() == 0:
+                self.sim_data = \
+                        self.create_data_structure(self.prot.data['no_of_time_steps'],
+                                                    frequency = self.dumping_data_frequency )
 
-        # Define simulation data holders for storing 
-        # 1-D variables (pressure, volume, etc.)
-        if self.comm.Get_rank() == 0:
-            self.sim_data = \
-                    self.create_data_structure(self.prot.data['no_of_time_steps'],
-                                                frequency = self.dumping_data_frequency )
-
-        # Now define data holder for spatial variables.
-        # Create local data holders for spatial varibles on each core
-        self.local_spatial_sim_data = \
-            self.create_data_structure_for_spatial_variables(self.prot.data['no_of_time_steps'],
-                                                                self.local_n_of_int_points,
-                                                                spatial_data_fields = spatial_data_fields,
-                                                                in_average = self.spatial_data_to_mean,
-                                                                frequency = self.dumping_data_frequency)
-        # Create a global data holder for spatial variables 
-        # on root core (i.e. 0)
-        if self.comm.Get_rank() == 0:
-            self.spatial_sim_data = \
+            # Now define data holder for spatial variables.
+            # Create local data holders for spatial varibles on each core
+            self.local_spatial_sim_data = \
                 self.create_data_structure_for_spatial_variables(self.prot.data['no_of_time_steps'],
-                                                                self.global_n_of_int_points,
-                                                                spatial_data_fields = spatial_data_fields,
-                                                                in_average = self.spatial_data_to_mean,
-                                                                frequency = self.dumping_data_frequency)
+                                                                    self.local_n_of_int_points,
+                                                                    spatial_data_fields = spatial_data_fields,
+                                                                    in_average = self.spatial_data_to_mean,
+                                                                    frequency = self.dumping_data_frequency)
+            # Create a global data holder for spatial variables 
+            # on root core (i.e. 0)
+            if self.comm.Get_rank() == 0:
+                self.spatial_sim_data = \
+                    self.create_data_structure_for_spatial_variables(self.prot.data['no_of_time_steps'],
+                                                                    self.global_n_of_int_points,
+                                                                    spatial_data_fields = spatial_data_fields,
+                                                                    in_average = self.spatial_data_to_mean,
+                                                                    frequency = self.dumping_data_frequency)
         # Step through the simulation
         self.t_counter = 0
         self.write_counter = 0
@@ -705,7 +1181,9 @@ class LV_simulation():
                 if self.comm.Get_rank() == 0:
                     self.check_output_directory_folder(path = mesh_out_path)
                 
-                if "mesh_object_to_save" in output_struct:
+                # SARA: Avoid creating a mesh writer for an empty buffered mesh list.
+                if ("mesh_object_to_save" in output_struct and
+                        (not self.optimized_output or output_struct["mesh_object_to_save"])):
                     if self.comm.Get_rank() == 0:
                         print 'mesh obj is defined'
                     self.mesh_obj_to_save = output_struct['mesh_object_to_save']
@@ -914,6 +1392,32 @@ class LV_simulation():
                     self.check_output_directory_folder(path = self.output_data_str)
         
         self.cnt = 0  #### out of time loop
+
+        # SARA: Collective output failure handling and final buffer flush.
+        if self.optimized_output:
+            for i in np.arange(self.prot.data['no_of_time_steps']+1):
+                runtime_error = None
+                try:
+                    self.implement_time_step(self.prot.data['time_step'])
+                except Exception as exc:
+                    runtime_error = '%s: %s' % (exc.__class__.__name__, exc)
+                # All participants that reach this boundary agree on failure.
+                # MPI process loss or failure inside a collective cannot be
+                # recovered by a Python output writer; see README.
+                errors = self.comm.allgather(runtime_error)
+                if any(errors):
+                    if not self.buffered.failed:
+                        self.buffered.flush(self.sim_data)
+                    raise RuntimeError('Buffered simulation stopped: %s' %
+                                       next(e for e in errors if e))
+            self.buffered.flush(self.sim_data)
+            # Close normal XDMF handles before marking successful completion.
+            if hasattr(self, 'solution_mesh'):
+                self.solution_mesh.close()
+            if hasattr(self, 'growth_mesh'):
+                self.growth_mesh.close()
+            self.buffered.finish(self.sim_data)
+            return
 
         for i in np.arange(self.prot.data['no_of_time_steps']+1):
             #self.implement_time_step(self.prot.data['time_step'])
@@ -1150,11 +1654,15 @@ class LV_simulation():
 
         # Advance the coronary tree.  This must stay AFTER solvenonlinear()
         # and after the compartment pressures are recomputed above: it reads
-        # the stress state and pressure_aorta, and both are one timestep
+        # the stress state and the aortic pressure, and both are one timestep
         # stale anywhere earlier in this method.
+        #
+        # Use p[0], not pressure_aorta: p[] is recomputed in the loop just
+        # above, whereas pressure_aorta is only refreshed by updata_data()
+        # much later in the timestep, so it lags by one step (~2 mmHg).
         if (self.perf):
             self.perf.implement_time_step(
-                self.circ.data['pressure_aorta'],
+                self.circ.data['p'][0],
                 time_step,
                 self.data['time'],
                 mesh_model=self.mesh.model)
@@ -1985,38 +2493,20 @@ class LV_simulation():
 
 
         self.update_data(time_step)
-
-        # Saving window ("save_last_n_cycles").  It opens at the first beat
-        # that starts with fewer than (n + 2) cycle lengths left: the beat it
-        # opens on loses at most its first dump interval, and n whole cycles
-        # follow.  Every rank holds the same heart-rate state, so every rank
-        # opens it on the same step -- the mesh writes below are collective.
-        if (not self.saving_on) and new_beat:
-            t_end = self.prot.data['no_of_time_steps'] * \
-                self.prot.data['time_step']
-            period = self.hr.data['t_active_period'] + \
-                self.hr.data['t_quiescent_period']
-            if (t_end - self.data['time']) < \
-                    (self.save_last_n_cycles + 2) * period:
-                self.saving_on = True
+        # SARA: Pass the current controller event, not the lagged data['new_beat'].
+        if self.optimized_output:
+            self._record_buffered_output(new_beat)
+        # SARA: Independent mesh stride; global/spatial CSV strides are separate.
+        mesh_due = (self.t_counter % self.mesh_output_frequency == 0
+                    if self.optimized_output else
+                    self.t_counter % self.dumping_data_frequency == 0)
+        if mesh_due:
+            if not self.optimized_output:
                 if self.comm.Get_rank() == 0:
-                    print 'Saving window opens at t = %.3f s (cycle %.3f s)' \
-                        % (self.data['time'], period)
-
-        if self.saving_on and \
-                self.t_counter%self.dumping_data_frequency == 0:
-            
-            if self.comm.Get_rank() == 0:
-                
-                print 'Dumping data ...'
-                self.write_complete_data_to_sim_data()
-
-            # Now update local spatial data for each core
-            if self.save_spatial_data:
+                    print 'Dumping data ...'
+                    self.write_complete_data_to_sim_data()
                 self.write_complete_data_to_spatial_sim_data(self.comm.Get_rank())
-
-            self.write_counter = self.write_counter + 1
-
+                self.write_counter += 1
 
             FE_DG0 = FiniteElement("DG",self.mesh.model['mesh'].ufl_cell(),0)
             FS_DG0 = FunctionSpace(self.mesh.model['mesh'],FE_DG0)
@@ -2695,17 +3185,237 @@ class LV_simulation():
 
         return data_dict
     
+    # SARA: Initialize selected global/spatial output and validate DOF ownership.
+    def _buffered_setup(self, output_struct):
+        """Initialize selected output, with no modification to mechanical state."""
+        config = _rahat_read_buffered_config(output_struct)
+        error = None
+        try:
+            self._buffered_field_specs = self._resolve_buffered_fields(
+                config['selected_spatial_fields'])
+            if config['selected_spatial_fields']:
+                qspace = self.mesh.model['function_spaces']['quadrature_space']
+                ids = np.asarray(self.dofmap)
+                if ids.shape != (self.local_n_of_int_points,):
+                    raise ValueError('Scalar quadrature DOFs do not match local material points')
+                # get_local() is in vector ownership order, not a sorted
+                # coordinate order. Detect incompatible local maps explicitly.
+                if hasattr(qspace.dofmap(), 'ownership_range'):
+                    lo, hi = qspace.dofmap().ownership_range()
+                    if not np.array_equal(ids, np.arange(lo, hi)):
+                        raise ValueError('Quadrature DOF map differs from vector ownership order')
+        except Exception as exc:
+            error = str(exc)
+        _rahat_collective_check(self.comm, error, 'Buffered output configuration')
+        signatures = self.comm.allgather(self._buffered_field_specs)
+        if any(signature != signatures[0] for signature in signatures):
+            raise RuntimeError('Spatial field definitions differ between MPI ranks')
+        self._buffered_reference_mesh = self.mesh
+        self._buffered_local_dofs = np.asarray(self.dofmap).copy()
+        self.buffered = _RahatBufferedOutput(self.comm, config,
+            self.prot.data['no_of_time_steps'], self.local_n_of_int_points,
+            self.global_n_of_int_points, self.dofmap_list)
+        self.global_csv_frequency = config['global_csv_frequency_n']
+        self.spatial_csv_frequency = config['spatial_csv_frequency_n']
+        self.mesh_output_frequency = config['mesh_frequency_n']
+        self.output_batch_size = config['batch_size']
+        # Global output keeps Rahat's existing data keys and sampling routine.
+        self.sim_data = None
+        error = None
+        if self.comm.Get_rank() == 0:
+            try:
+                self.sim_data = self.create_data_structure(
+                    self.output_batch_size-1, frequency=1)
+                self.sim_data['write_mode'] = 1
+            except Exception as exc:
+                error = str(exc)
+        _rahat_collective_check(self.comm, error, 'Global buffer allocation')
+        self.local_spatial_sim_data = {}
+        if self.comm.Get_rank() == 0:
+            self.spatial_sim_data = {}
+        self.buffered.prepare_directory(output_struct.get('mesh_output_path', [None])[0])
+        self.buffered.set_global_schema(self.sim_data)
+        if self.buffered.fields:
+            self._write_buffered_reference()
+
+    # SARA: Resolve only requested fields, including scalar myosin populations.
+    def _resolve_buffered_fields(self, fields):
+        """Resolve names against Rahat's own model, not Sara's extra modules."""
+        fn = self.mesh.model['functions']
+        direct = {'Sff': ('data', 'Sff'), 'sff_mean': ('data', 'sff_mean'),
+                  'alpha_f': ('data', 'alpha_f'), 'hs_length': ('data', 'hsl'),
+                  'hsl': ('data', 'hsl'), 'cb_stress': ('attribute', 'cb_stress_list'),
+                  'pass_stress_feedback': ('attribute', 'pass_stress_list')}
+        tensor = {'active_stress': 'Pactive', 'total_passive': 'passive_total_stress',
+                  'myofiber_passive': 'myo_passive_PK2', 'bulk_passive': 'bulk_passive',
+                  'incomp_stress': 'incomp_stress', 'total_stress_spatial': 'total_stress',
+                  'total_stress': 'total_stress'}
+        for name, key in tensor.items():
+            if key in fn and 'f0' in fn:
+                direct[name] = ('fiber_stress', key)
+        for name, key in (('Sff_mesh','Sff'), ('fiber_strain','fiber_strain'),
+                          ('fr_angle','fdiff_ang'), ('endo_dist','endo_dist')):
+            if key in fn:
+                direct[name] = ('project', key)
+        if ('pressure_variable' in self.mesh.model['uflforms'].parameters):
+            direct['imp_pressure'] = ('imp_pressure', None)
+        for name, key in (('f01', ('f0',0)), ('f02', ('f0',1)), ('f03', ('f0',2)),
+                          ('dx', ('w',0)), ('dy', ('w',1)), ('dz', ('w',2)),
+                          ('eccx', ('ecc',0)), ('eccy', ('ecc',1)), ('eccz', ('ecc',2)),
+                          ('errx', ('err',0)), ('erry', ('err',1)), ('errz', ('err',2)),
+                          ('ellx', ('ell',0)), ('elly', ('ell',1)), ('ellz', ('ell',2))):
+            if key[0] in fn:
+                direct[name] = ('component', key)
+        # Explicit prefixes disambiguate same-name scalar MyoSim states.
+        for level, obj in (('myofilaments', self.hs.myof),
+                           ('membranes', self.hs.memb), ('half_sarcomeres', self.hs)):
+            for name, value in obj.data.items():
+                try:
+                    arr = np.asarray(value)
+                except (ValueError, TypeError):
+                    continue
+                if arr.ndim == 0 and arr.dtype.kind in 'biuf':
+                    spec = ('state', (level, name))
+                    direct.setdefault(name, spec)
+                    direct[level + '.' + name] = spec
+        if self.gr:
+            for name, value in self.gr.data.items():
+                if np.asarray(value).shape == (self.local_n_of_int_points,):
+                    direct[name] = ('growth', name)
+        # lx/ly/lz are immutable one-row geometry CSVs, not time histories.
+        unknown = sorted(set(fields)-set(direct))
+        if unknown:
+            raise ValueError('Unavailable spatial_csv_fields: %s. Available: %s' %
+                             (', '.join(unknown), ', '.join(sorted(direct))))
+        return dict((f, direct[f]) for f in fields)
+
+    # SARA: Export immutable Gauss-point coordinates and IDs.
+    def _write_buffered_reference(self):
+        qspace = self.mesh.model['function_spaces']['quadrature_space']
+        error = None
+        local = None
+        try:
+            xyz = qspace.tabulate_dof_coordinates().reshape((-1, 3))
+            if xyz.shape != (self.local_n_of_int_points, 3):
+                raise ValueError('Reference coordinates do not match owned quadrature DOFs')
+            local = {'quadrature_dof': xyz}
+        except Exception as exc:
+            error = str(exc)
+        _rahat_collective_check(self.comm, error, 'Reference coordinates')
+        # Assemble output-only local axes in the same scalar quadrature space
+        # as the CSV fields (rather than assuming vector DOF interleaving).
+        fn = self.mesh.model['functions']
+        for name in ('ecc', 'err', 'ell'):
+            if name in fn:
+                local[name] = np.column_stack([
+                    project(fn[name][i], qspace).vector().get_local()[:]
+                    for i in range(3)])
+        if 'endo_dist' in fn:
+            local['norm_dist_endo'] = project(
+                fn['endo_dist'], qspace).vector().get_local()[:]
+        self.buffered.write_reference(local)
+
+    # SARA: Extract requested states/stresses on the scalar quadrature space.
+    def _extract_buffered_spatial(self):
+        """Evaluate only the requested scalar fields at the output sampling point."""
+        qspace = self.mesh.model['function_spaces']['quadrature_space']
+        fn = self.mesh.model['functions']
+        values = {}
+        cache = {}
+        for field in self.buffered.fields:
+            spec = self._buffered_field_specs[field]
+            error = None
+            try:
+                if spec not in cache:
+                    kind, key = spec
+                    if kind == 'data':
+                        result = self.data[key]
+                    elif kind == 'attribute':
+                        result = getattr(self, key)
+                    elif kind == 'growth':
+                        result = self.gr.data[key]
+                    elif kind == 'state':
+                        level, name = key
+                        if level == 'myofilaments':
+                            result = [h.myof.data[name] for h in self.hs_objs_list]
+                        elif level == 'membranes':
+                            result = [h.memb.data[name] for h in self.hs_objs_list]
+                        else:
+                            result = [h.data[name] for h in self.hs_objs_list]
+                    else:
+                        if kind == 'fiber_stress':
+                            f0 = fn['f0']
+                            expression = inner(f0, fn[key]*f0)
+                        elif kind == 'project':
+                            expression = fn[key]
+                        elif kind == 'imp_pressure':
+                            expression = self.mesh.model['uflforms'].parameters['pressure_variable']
+                        elif kind == 'component':
+                            name, i = key
+                            expression = fn[name].sub(0)[i] if name == 'w' else fn[name][i]
+                        else:
+                            raise ValueError('Unknown spatial output specification: ' + str(spec))
+                        result = project(expression, qspace).vector().get_local()[:]
+                    cache[spec] = np.asarray(result, dtype=float)
+                values[field] = cache[spec]
+                if values[field].shape != (self.local_n_of_int_points,) or \
+                        not np.isfinite(values[field]).all():
+                    raise ValueError('Expected finite scalar values at every local Gauss point')
+            except Exception as exc:
+                error = str(exc)
+            _rahat_collective_check(self.comm, error, 'Spatial field ' + field)
+        return values
+
+    # SARA: Advance the independent global/spatial buffers every due step.
+    def _record_buffered_output(self, new_beat=False):
+        writer = self.buffered
+        # Every mechanical step observes the beat, even if neither CSV is due.
+        writer.observe_beat(new_beat, self.t_counter, float(self.data['time']), self.sim_data)
+        global_due = self.t_counter % self.global_csv_frequency == 0
+        spatial_due = writer.spatial_sampling_enabled() and self.t_counter % self.spatial_csv_frequency == 0
+        if not (global_due or spatial_due):
+            return
+        error = None
+        if writer.fields and (self.mesh is not self._buffered_reference_mesh or
+                self.local_n_of_int_points != writer.local_count or
+                not np.array_equal(self.dofmap, self._buffered_local_dofs)):
+            error = 'Mesh/DOF layout changed; cannot mix material-point identities'
+        _rahat_collective_check(self.comm, error, 'Quadrature output mapping')
+        error = None
+        if global_due and self.comm.Get_rank() == 0:
+            old_counter = self.write_counter
+            try:
+                self.write_counter = writer.global_count
+                self.write_complete_data_to_sim_data()
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                self.write_counter = old_counter
+        _rahat_collective_check(self.comm, error, 'Global output extraction')
+        if spatial_due:
+            error = None
+            try:
+                writer.put_spatial(self._extract_buffered_spatial(),
+                                   float(self.data['time']))
+            except Exception as exc:
+                error = str(exc)
+            _rahat_collective_check(self.comm, error, 'Spatial output extraction')
+        writer.global_count += int(global_due)
+        writer.spatial_count += int(spatial_due)
+        if (writer.global_count >= writer.batch_size or
+                writer.spatial_count >= writer.batch_size):
+            writer.flush(self.sim_data)
+
+    # SARA: Flush bounded buffers while retaining legacy output.
     def handle_output(self, outputstruct):
-        """Simplified version that only saves main data.csv"""
+        """Flush selected batches or retain legacy main CSV behavior."""
+        if getattr(self, 'optimized_output', False):
+            self.buffered.flush(self.sim_data)
+            return
         if outputstruct and self.comm.Get_rank() == 0:
             if self.output_data_str:
                 # Save main simulation data to data.csv
                 output_sim_data = pd.DataFrame(data=self.sim_data)
-                # Only the rows written so far: the table is pre-sized for
-                # every dump, so a saving window (or a write part-way through
-                # a run) would otherwise leave rows of zeros.  At the end of
-                # a full-save run this is every row, as before.
-                output_sim_data = output_sim_data.iloc[:self.write_counter]
                 output_sim_data.to_csv(self.output_data_str)
         return
 
